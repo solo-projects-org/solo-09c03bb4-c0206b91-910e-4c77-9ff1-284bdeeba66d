@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>离策评估台 · 极端样例与加权复审序</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <h1>离策评估台（Off-Policy Evaluation）</h1>
+    <p>
+      用旧日志评估新策略。权重在对数域以 log-sum-exp 计算，低温下的上下溢不会影响结果；
+      复审序采用 Efraimidis–Spirakis 加权无放回抽样，撤回未入选批次不改变已抽次序。
+      版号发布即不可变，会话锁定版号 / 抽样额 / 种子，新版号不影响旧会话。
+    </p>
+  </header>
+
+  <main>
+    <!-- 1. 版号 -->
+    <section class="panel">
+      <h2>① 策略版号 <span class="tag">不可变 · 单调推进</span></h2>
+      <p class="hint">发布权重向量 w 与严格正温度 T；log_w = ⟨w,x⟩/T − old_log_prob。</p>
+      <label>权重向量（JSON 数组，如 [1] 或 [0.5, -1.2]）</label>
+      <input id="w-weights" value="[1]" />
+      <div class="row">
+        <div>
+          <label>温度 T（&gt; 0）</label>
+          <input id="w-temp" type="number" step="any" value="0.001" />
+        </div>
+        <div style="display:flex; align-items:flex-end;">
+          <button id="btn-publish">发布新版号</button>
+        </div>
+      </div>
+      <div id="msg-version" class="message"></div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>版号</th><th>权重</th><th class="num">温度</th></tr></thead>
+          <tbody id="tb-versions"><tr><td colspan="3" class="muted">尚未发布</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. 会话 -->
+    <section class="panel">
+      <h2>② 复审会话 <span class="tag">锁定版号</span></h2>
+      <p class="hint">创建后锁定版号、正整数抽样额与整数种子；之后发布新版号不会改动旧会话。</p>
+      <label>锁定版号</label>
+      <select id="s-version"></select>
+      <div class="row">
+        <div>
+          <label>抽样额（正整数）</label>
+          <input id="s-quota" type="number" min="1" step="1" value="3" />
+        </div>
+        <div>
+          <label>种子（整数）</label>
+          <input id="s-seed" type="number" step="1" value="42" />
+        </div>
+        <div style="display:flex; align-items:flex-end;">
+          <button id="btn-session">创建会话</button>
+        </div>
+      </div>
+      <div id="msg-session" class="message"></div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>会话</th><th>锁定版号</th><th class="num">抽样额</th><th class="num">种子</th></tr></thead>
+          <tbody id="tb-sessions"><tr><td colspan="4" class="muted">尚未创建</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 3. 批次合入 -->
+    <section class="panel wide">
+      <h2>③ 样本批次 <span class="tag">按批号合入 / 撤回</span></h2>
+      <p class="hint">
+        批号唯一、样本号库内唯一；数据有误（缺字段、维度不符、NaN/Infinity）或批号 / 样本号重号时
+        <b>整批拒收，在库原态保留</b>。撤回按批号释放样本号。
+      </p>
+      <div class="row">
+        <div style="flex: 0 0 200px;">
+          <label>批号</label>
+          <input id="b-id" value="batch-001" />
+        </div>
+        <div style="flex: 2 1 300px;">
+          <label>样本 JSON（sample_id / features / old_log_prob / reward）</label>
+          <textarea id="b-samples"></textarea>
+        </div>
+      </div>
+      <div class="toolbar">
+        <button id="btn-ingest">合入批次</button>
+        <button class="secondary" id="btn-load-spec">填入题面极端样例</button>
+        <button class="secondary" id="btn-load-overflow">填入溢出压力样例</button>
+        <button class="ghost" id="btn-refresh">刷新在库</button>
+        <button class="danger" id="btn-reset">清空全部状态</button>
+      </div>
+      <div id="msg-batch" class="message"></div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>批号</th><th class="num">样本数</th><th>样本号</th><th></th></tr>
+          </thead>
+          <tbody id="tb-batches"><tr><td colspan="4" class="muted">空库</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. 评估 -->
+    <section class="panel wide">
+      <h2>④ 离策评估与复审序 <span class="tag">自归一重要性采样</span></h2>
+      <p class="hint">
+        选择会话后计算：自归一回报估值 Σpᵢrᵢ、最大占比 max pᵢ，以及按占比逐轮无放回抽出的复审序。
+        空库时估值与占比置空。
+      </p>
+      <div class="toolbar">
+        <div style="flex:0 0 260px;">
+          <select id="e-session" style="margin-top:0;"></select>
+        </div>
+        <button id="btn-evaluate" style="margin-top:0;">计算评估</button>
+        <button class="secondary" id="btn-invariance" style="margin-top:0;">
+          自检：w,T ×1000 与旧对数概率 ±1000
+        </button>
+      </div>
+      <div id="msg-eval" class="message"></div>
+
+      <div class="cards">
+        <div class="card">
+          <div class="k">自归一回报估值</div>
+          <div class="v accent" id="e-estimate">—</div>
+        </div>
+        <div class="card">
+          <div class="k">最大占比 max pᵢ</div>
+          <div class="v warn" id="e-max-share">—</div>
+        </div>
+        <div class="card">
+          <div class="k">在库样本数 / 抽样额</div>
+          <div class="v" id="e-count">—</div>
+        </div>
+        <div class="card">
+          <div class="k">锁定版号 / 种子</div>
+          <div class="v" id="e-lock" style="font-size:16px;">—</div>
+        </div>
+      </div>
+
+      <h3 style="font-size:14px; margin:16px 0 4px;">复审序（逐轮无放回，含当轮条件占比）</h3>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th class="num">轮次</th><th>样本号</th><th class="num">全局占比 pᵢ</th>
+              <th class="num">条件占比</th><th class="num">回报</th><th>占比条</th>
+            </tr>
+          </thead>
+          <tbody id="tb-rounds">
+            <tr><td colspan="6" class="muted">尚未计算</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 style="font-size:14px; margin:16px 0 4px;">在库样本权重明细（按占比降序）</h3>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>样本号</th><th>特征</th><th class="num">旧对数概率</th>
+              <th class="num">回报</th><th class="num">log 权重</th><th class="num">占比 pᵢ</th>
+            </tr>
+          </thead>
+          <tbody id="tb-samples">
+            <tr><td colspan="6" class="muted">尚未计算</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    对数域 log-sum-exp · Efraimidis–Spirakis 加权无放回抽样 · 零第三方依赖 · Docker Compose 一键启动
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
