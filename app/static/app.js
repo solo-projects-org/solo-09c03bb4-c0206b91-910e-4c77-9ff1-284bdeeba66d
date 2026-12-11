@@ -100,6 +100,19 @@ function renderSessions() {
     </tr>`).join("");
 }
 
+const COLLAPSE_SAMPLE_IDS = 8; // 超过该数量的样本号折叠显示，避免大批次卡死渲染。
+
+function renderSampleIds(ids) {
+  if (ids.length <= COLLAPSE_SAMPLE_IDS) {
+    return ids.map(escapeHtml).join(", ");
+  }
+  const head = ids.slice(0, COLLAPSE_SAMPLE_IDS).map(escapeHtml).join(", ");
+  return (
+    `<details class="ids-collapse"><summary>${head} … 等 ${ids.length} 个</summary>` +
+    `<div class="mono wrap">${ids.map(escapeHtml).join(", ")}</div></details>`
+  );
+}
+
 function renderBatches() {
   const tbody = $("tb-batches");
   if (!state.batches.length) {
@@ -110,7 +123,7 @@ function renderBatches() {
     <tr>
       <td><span class="pill">${escapeHtml(b.batch_id)}</span></td>
       <td class="num">${b.sample_count}</td>
-      <td class="mono wrap">${b.sample_ids.map(escapeHtml).join(", ")}</td>
+      <td class="mono wrap">${renderSampleIds(b.sample_ids)}</td>
       <td>
         <button class="small danger" data-withdraw="${escapeHtml(b.batch_id)}">撤回</button>
       </td>
@@ -145,6 +158,7 @@ function renderEvaluation(result) {
       '<tr><td colspan="6"><div class="empty-note">空库：估值、占比与复审序均置空</div></td></tr>';
     $("tb-samples").innerHTML =
       '<tr><td colspan="6"><div class="empty-note">空库无样本</div></td></tr>';
+    $("e-samples-note").textContent = "空库无明细";
     return;
   }
 
@@ -177,6 +191,9 @@ function renderEvaluation(result) {
       <td class="num">${fmt(s.log_weight, 10)}</td>
       <td class="num">${fmt(s.share, 10)}</td>
     </tr>`).join("");
+  $("e-samples-note").textContent = result.limit === null || result.limit === undefined
+    ? `明细共 ${result.samples.length} 条（全量）`
+    : `明细显示前 ${result.samples.length} 条（limit=${result.limit}，在库 ${result.library_size} 条）`;
 }
 
 // --------------------------------------------------------------------------- //
@@ -256,14 +273,23 @@ $("btn-evaluate").addEventListener("click", async () => {
     showMessage("msg-eval", "err", "请先创建并选择会话。");
     return;
   }
+  const rawLimit = $("e-limit").value.trim();
+  if (!/^\d+$/.test(rawLimit)) {
+    showMessage("msg-eval", "err", "limit 必须是非负整数。");
+    return;
+  }
   try {
-    const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/evaluation`);
+    const result = await api(
+      `/api/sessions/${encodeURIComponent(sessionId)}/evaluation` +
+      `?limit=${encodeURIComponent(rawLimit)}`
+    );
     renderEvaluation(result);
     if (result.empty) {
       showMessage("msg-eval", "info", "当前为空库，估值与占比已置空。");
     } else {
       showMessage("msg-eval", "ok",
-        `评估完成：估值 ${fmt(result.estimate, 8)}，最大占比 ${fmt(result.max_share, 8)}。`);
+        `评估完成：估值 ${fmt(result.estimate, 8)}，最大占比 ${fmt(result.max_share, 8)}，` +
+        `明细 ${result.samples.length} 条。`);
     }
   } catch (err) {
     showMessage("msg-eval", "err", `评估失败：${err.message}`);

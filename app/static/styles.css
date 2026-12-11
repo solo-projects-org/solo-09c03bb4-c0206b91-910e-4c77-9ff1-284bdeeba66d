@@ -291,3 +291,22 @@ footer {
   main { grid-template-columns: 1fr; }
   .panel.wide { grid-column: auto; }
 }
+
+/* 大批次样本号折叠 */
+.ids-collapse summary {
+  cursor: pointer;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.ids-collapse summary:hover {
+  color: var(--text, inherit);
+}
+.ids-collapse > div {
+  max-height: 160px;
+  overflow: auto;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--line, #ddd);
+  border-radius: 6px;
+  background: var(--panel-2);
+}

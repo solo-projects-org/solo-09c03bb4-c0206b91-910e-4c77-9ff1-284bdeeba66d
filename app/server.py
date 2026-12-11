@@ -18,7 +18,9 @@ POST   /api/batches            按批号合入样本（原子校验，拒收保�
 GET    /api/batches            批次列表
 DELETE /api/batches/<batch_id> 撤回批次，释放样本号
 
-GET    /api/sessions/<id>/evaluation   离策评估结果
+GET    /api/sessions/<id>/evaluation?limit=N   离策评估结果
+       （limit 可选非负整数：只返回占比降序前 N 条 samples 明细，
+        估值 / 最大占比 / 复审序仍按全库计算）
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from app.core import (
     ConflictError,
@@ -83,6 +85,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise ValidationError("请求体必须是 JSON 对象")
         return payload
 
+    def _query_limit(self):
+        """解析评估接口的 ``?limit=N``；缺省返回 None（全量明细）。
+
+        只接受非负整数（数字字面量，不接受符号 / 小数 / 空串）；
+        非法值抛 ``ValidationError``（HTTP 400）。
+        """
+        raw = parse_qs(
+            urlparse(self.path).query, keep_blank_values=True
+        ).get("limit")
+        if raw is None:
+            return None
+        if len(raw) != 1:
+            raise ValidationError("limit 只能给出一次")
+        text = raw[0]
+        if not text or not text.isascii() or not text.isdigit():
+            raise ValidationError("limit 必须是非负整数")
+        return int(text)
+
     def _handle_domain_error(self, exc: Exception) -> None:
         if isinstance(exc, NotFoundError):
             self._send_error(404, "not_found", str(exc))
@@ -117,7 +137,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._send_json({"batches": self.store.list_batches()})
             elif path.startswith("/api/sessions/") and path.endswith("/evaluation"):
                 session_id = unquote(path[len("/api/sessions/"): -len("/evaluation")])
-                self._send_json(self.store.evaluate(session_id))
+                limit = self._query_limit()
+                self._send_json(self.store.evaluate(session_id, limit))
             else:
                 self._send_error(404, "not_found", f"无此路由：{path}")
         except Exception as exc:  # 领域错误转响应，其余走默认 500
@@ -197,7 +218,10 @@ def _reject_constant(value: str):
 
 
 def create_server(host: str = "0.0.0.0", port: int = 8000) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), ApiHandler)
+    server = ThreadingHTTPServer((host, port), ApiHandler)
+    # 请求线程按需创建、用完即退；避免大库评估并发时线程堆积。
+    server.daemon_threads = True
+    return server
 
 
 def main() -> None:

@@ -115,11 +115,19 @@
         <div style="flex:0 0 260px;">
           <select id="e-session" style="margin-top:0;"></select>
         </div>
+        <div style="flex:0 0 150px;">
+          <label for="e-limit" style="margin-top:0;">明细条数 limit</label>
+          <input id="e-limit" type="number" min="0" step="1" value="50" style="margin-top:0;" />
+        </div>
         <button id="btn-evaluate" style="margin-top:0;">计算评估</button>
         <button class="secondary" id="btn-invariance" style="margin-top:0;">
           自检：w,T ×1000 与旧对数概率 ±1000
         </button>
       </div>
+      <p class="hint" style="margin-top:6px;">
+        明细只取占比降序前 limit 条（非负整数，默认 50）；估值、最大占比与复审序始终按全库计算，
+        与全量结果一致。
+      </p>
       <div id="msg-eval" class="message"></div>
 
       <div class="cards">
@@ -157,6 +165,7 @@
       </div>
 
       <h3 style="font-size:14px; margin:16px 0 4px;">在库样本权重明细（按占比降序）</h3>
+      <p class="hint" id="e-samples-note" style="margin-top:0;">—</p>
       <div class="table-scroll">
         <table>
           <thead>

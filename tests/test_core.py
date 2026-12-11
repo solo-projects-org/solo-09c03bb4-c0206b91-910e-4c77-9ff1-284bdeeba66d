@@ -470,3 +470,344 @@ class DeterminismTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class LimitTests(unittest.TestCase):
+    """可选非负整数 limit：只裁剪明细，全库结果与复审序不变。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store, cls.session_id = _spec_store()
+        cls.full = cls.store.evaluate(cls.session_id)
+
+    def test_limit_truncates_detail_prefix(self):
+        for limit in (0, 1, 2):
+            result = self.store.evaluate(self.session_id, limit)
+            self.assertEqual(result["limit"], limit)
+            self.assertEqual(
+                result["samples"],
+                self.full["samples"][:limit],
+                "明细必须是全量占比降序结果的前缀",
+            )
+            self.assertEqual(result["estimate"], self.full["estimate"])
+            self.assertEqual(result["max_share"], self.full["max_share"])
+            self.assertEqual(result["rounds"], self.full["rounds"])
+
+    def test_limit_larger_than_library_returns_everything(self):
+        result = self.store.evaluate(self.session_id, 10_000)
+        self.assertEqual(result["samples"], self.full["samples"])
+        self.assertEqual(result["estimate"], self.full["estimate"])
+
+    def test_full_result_exposes_limit_none(self):
+        self.assertIsNone(self.full["limit"])
+        self.assertEqual(len(self.full["samples"]), 3)
+
+    def test_invalid_limit_rejected(self):
+        for bad in (-1, 1.0, 1.5, "3", True, False, [1], {}):
+            with self.assertRaises(ValidationError):
+                self.store.evaluate(self.session_id, bad)
+
+    def test_limit_zero_on_empty_library(self):
+        store = Store()
+        version = store.publish_version([1.0], 1.0)
+        session = store.create_session(version["version_id"], 2, 1)
+        result = store.evaluate(session["session_id"], 0)
+        self.assertTrue(result["empty"])
+        self.assertEqual(result["samples"], [])
+        self.assertIsNone(result["estimate"])
+
+
+class ConcurrencyTests(unittest.TestCase):
+    """写操作不等在途评估，且并发读写都只见已提交快照。"""
+
+    @staticmethod
+    def _build(size=4000, dim=64):
+        store = Store()
+        version = store.publish_version([1.0] * dim, 1.0)
+        session = store.create_session(version["version_id"], 5, 11)
+        batch = [
+            _sample(f"g{i}", [(i * 7 + j) % 9 / 4 - 1 for j in range(dim)],
+                    -i / 100.0, float(i % 10))
+            for i in range(size)
+        ]
+        store.ingest_batch("base", batch)
+        return store, session["session_id"]
+
+    def test_writes_do_not_wait_for_inflight_evaluation(self):
+        import threading
+
+        store, session_id = self._build()
+        store.evaluate(session_id)  # 预热缓存
+        started = threading.Event()
+        release = threading.Event()
+        original = type(store)._analysis
+
+        def slow_analysis(snap, version):
+            started.set()
+            release.wait(5)
+            return original(snap, version)
+
+        type(store)._analysis = staticmethod(slow_analysis)
+        try:
+            worker_result = {}
+            worker = threading.Thread(
+                target=lambda: worker_result.update(
+                    store.evaluate(session_id, 5)
+                )
+            )
+            worker.start()
+            self.assertTrue(started.wait(5), "评估未能开始在途计算")
+            # 评估被卡在慢路径时，写操作必须立即完成。
+            started_at = time.perf_counter()
+            store.ingest_batch(
+                "tiny", [_sample("fresh", [0.0] * 64, 0.0, 1.0)]
+            )
+            store.withdraw_batch("tiny")
+            elapsed = time.perf_counter() - started_at
+            self.assertLess(elapsed, 0.5, "写操作不应对在途评估加锁等待")
+            release.set()
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
+            # 在途评估捕获的是开始前的完整快照，其中的库大小必须是自洽的
+            # 已提交值（4000），绝不能是写操作进行中的中间态。
+            self.assertEqual(worker_result["library_size"], 4000,
+                             "在途评估必须看到完整已提交快照")
+            fresh = store.evaluate(session_id, 5)
+            self.assertEqual(fresh["library_size"], 4000,
+                             "评估结束后新快照应反映已撤回的临时批")
+        finally:
+            type(store)._analysis = staticmethod(original)
+            release.set()
+
+    def test_readers_never_see_partial_batch(self):
+        import threading
+
+        store, session_id = self._build(size=200)
+        stop = threading.Event()
+        errors = []
+
+        def writer():
+            index = 0
+            while not stop.is_set():
+                index += 1
+                bid = f"w{index}"
+                store.ingest_batch(
+                    bid,
+                    [_sample(f"n{index}", [0.0] * 64, 0.0, 1.0)],
+                )
+                store.withdraw_batch(bid)
+
+        def reader():
+            while not stop.is_set():
+                result = store.evaluate(session_id, 3)
+                size = result["library_size"]
+                if size not in (200, 201):
+                    errors.append(size)
+
+        threads = [threading.Thread(target=writer),
+                   threading.Thread(target=reader)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.6)
+        stop.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(errors, [], "评估读到了半提交的批大小")
+
+    def test_inflight_withdrawal_does_not_error_and_frees_memory(self):
+        import gc
+        import threading
+        import weakref
+
+        store, session_id = self._build(size=1000)
+        store.evaluate(session_id)
+        original = type(store)._analysis
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_analysis(snap, version):
+            started.set()
+            release.wait(5)
+            return original(snap, version)
+
+        type(store)._analysis = staticmethod(slow_analysis)
+        try:
+            outcome = {}
+
+            def worker():
+                try:
+                    outcome["result"] = store.evaluate(session_id, 5)
+                except Exception as exc:  # pragma: no cover - 失败即问题
+                    outcome["error"] = exc
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            # 评估在途时撤回整批：不得报错，且不得阻塞。
+            store.withdraw_batch("base")
+            self.assertTrue(store.evaluate(session_id)["empty"])
+            release.set()
+            thread.join(10)
+            self.assertNotIn("error", outcome, "在途撤回不应让评估报错")
+            self.assertFalse(outcome["result"]["empty"],
+                             "在途评估继续使用它开始时的已提交快照")
+            self.assertEqual(outcome["result"]["library_size"], 1000)
+        finally:
+            type(store)._analysis = staticmethod(original)
+            release.set()
+
+        # 在途评估结束后，被撤回批次的样本内存应可回收。
+        store.ingest_batch(
+            "temp",
+            [_sample(f"t{i}", [0.0] * 64, 0.0, 1.0) for i in range(500)],
+        )
+        refs = [
+            weakref.ref(entry.sample.features)
+            for entry in store._snapshot.entries
+        ]
+        self.assertTrue(all(ref() is not None for ref in refs))
+        store.evaluate(session_id)
+        store.withdraw_batch("temp")
+        store.evaluate(session_id)
+        gc.collect()
+        self.assertTrue(
+            all(ref() is None for ref in refs),
+            "撤回后样本特征数组应被回收（内存释放）",
+        )
+        # 撤回后重新合入同一批号，评估恢复。
+        store.ingest_batch(
+            "base",
+            [_sample(f"g{i}", [0.0] * 64, 0.0, 1.0) for i in range(10)],
+        )
+        self.assertEqual(store.evaluate(session_id)["library_size"], 10)
+
+
+class SpecScenarioTests(unittest.TestCase):
+    """题面 128 维 / 4 版号 / 3.2 万样本的端到端数值与 limit 契约。"""
+
+    DIM = 128
+    COUNT = 32000
+    K = 1  # s1 对应 k=1
+
+    @classmethod
+    def setUpClass(cls):
+        store = Store()
+        for k in range(1, 5):
+            weights = [((j * k % 17) - 8) / 8 for j in range(cls.DIM)]
+            store.publish_version(weights, 0.5)
+            store.create_session(f"v{k}", 32, 1)
+        for b in range(8):
+            store.ingest_batch(
+                f"b{b}",
+                [
+                    _sample(
+                        g,
+                        [((3 * g + 5 * j) % 17) / 8 - 1 for j in range(cls.DIM)],
+                        -g / 4096,
+                        g % 10,
+                    )
+                    for g in range(b * 4000, (b + 1) * 4000)
+                ],
+            )
+        cls.store = store
+
+    def test_estimate_and_first_round_with_limit_50(self):
+        result = self.store.evaluate("s1", 50)
+        self.assertEqual(result["library_size"], self.COUNT)
+        self.assertAlmostEqual(result["estimate"], 4.509393, delta=1e-6)
+        self.assertEqual(result["rounds"][0]["sample_id"], 66)
+        self.assertEqual(len(result["samples"]), 50)
+        self.assertEqual(len(result["rounds"]), 32)
+
+    def test_limit_does_not_change_whole_library_results(self):
+        limited = self.store.evaluate("s1", 50)
+        full = self.store.evaluate("s1")
+        self.assertEqual(limited["estimate"], full["estimate"])
+        self.assertEqual(limited["max_share"], full["max_share"])
+        self.assertEqual(limited["rounds"], full["rounds"])
+        self.assertEqual(full["samples"][:50], limited["samples"])
+        self.assertEqual(len(full["samples"]), self.COUNT)
+
+    def test_all_four_versions_evaluate(self):
+        estimates = []
+        for k in range(1, 5):
+            result = self.store.evaluate(f"s{k}", 4)
+            self.assertEqual(len(result["samples"]), 4)
+            self.assertLessEqual(result["max_share"], 1.0)
+            self.assertTrue(all(0.0 <= row["share"] <= 1.0
+                                for row in result["rounds"]))
+            estimates.append(result["estimate"])
+        self.assertEqual(len(set(estimates)), 4)
+
+
+class IncrementalCacheTests(unittest.TestCase):
+    """增量继承的全库分析必须与从零重算给出同一结果（≤1e-9）。"""
+
+    @staticmethod
+    def _fresh(data, quota=4, seed=7):
+        store = Store()
+        version = store.publish_version([0.5, -0.25], 0.6)
+        session = store.create_session(version["version_id"], quota, seed)
+        store.ingest_batch("all", data)
+        return store.evaluate(session["session_id"])
+
+    def test_add_and_withdraw_match_fresh_recompute(self):
+        data = [
+            _sample(f"k{i}", [((i * 5 + j) % 7) / 4 - 1 for j in range(2)],
+                    (i % 5) * 0.37 - 1.1, float(i % 3))
+            for i in range(12)
+        ]
+        store = Store()
+        version = store.publish_version([0.5, -0.25], 0.6)
+        session = store.create_session(version["version_id"], 4, 7)
+        store.ingest_batch("first", data[:8])
+        before_add = store.evaluate(session["session_id"])
+        store.ingest_batch("second", data[8:])
+        after_add = store.evaluate(session["session_id"])
+
+        fresh = self._fresh(data)
+        self.assertEqual(
+            [row["sample_id"] for row in after_add["rounds"]],
+            [row["sample_id"] for row in fresh["rounds"]],
+        )
+        self.assertLessEqual(abs(after_add["estimate"] - fresh["estimate"]), 1e-9)
+        self.assertLessEqual(
+            abs(after_add["max_share"] - fresh["max_share"]), 1e-9
+        )
+
+        # 撤回后重算，与只含剩余样本的全新库一致。
+        store.withdraw_batch("second")
+        after_remove = store.evaluate(session["session_id"])
+        fresh_subset = self._fresh(data[:8])
+        self.assertEqual(after_remove["estimate"], before_add["estimate"])
+        self.assertLessEqual(
+            abs(after_remove["estimate"] - fresh_subset["estimate"]), 1e-9
+        )
+        # 条件占比随剩余库变化，但抽查次序必须与仅有前 8 条时逐位一致。
+        self.assertEqual(
+            [row["sample_id"] for row in after_remove["rounds"]],
+            [row["sample_id"] for row in before_add["rounds"]],
+        )
+
+    def test_incremental_add_keeps_limit_prefix(self):
+        data = [
+            _sample(f"q{i}", [float(i % 4)], -i / 10.0, float(i % 6))
+            for i in range(30)
+        ]
+        store = Store()
+        version = store.publish_version([1.0], 1.0)
+        session = store.create_session(version["version_id"], 5, 3)
+        store.ingest_batch("base", data[:20])
+        limited = store.evaluate(session["session_id"], 3)
+        full = store.evaluate(session["session_id"])
+        self.assertEqual(limited["samples"], full["samples"][:3])
+        self.assertEqual(limited["estimate"], full["estimate"])
+        self.assertEqual(limited["rounds"], full["rounds"])
+
+        store.ingest_batch("more", data[20:])
+        limited2 = store.evaluate(session["session_id"], 3)
+        full2 = store.evaluate(session["session_id"])
+        self.assertEqual(limited2["samples"], full2["samples"][:3])
+        self.assertEqual(limited2["estimate"], full2["estimate"])
+        self.assertEqual(limited2["rounds"], full2["rounds"])
+        self.assertEqual(full2["library_size"], 30)

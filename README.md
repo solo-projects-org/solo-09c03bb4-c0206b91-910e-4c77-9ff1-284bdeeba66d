@@ -11,6 +11,11 @@
   整批拒收，在库原态保留。
 * **零漂移复审序**：Efraimidis–Spirakis 加权无放回抽样，比较键只依赖样本自身与种子，
   撤回未入选批次不改变已抽次序，撤回后重新合入结果完全复原。
+* **读不阻塞写**：样本库以不可变快照发布，评估在锁外计算；写操作从不等在途评估，
+  并发读写都只见完整已提交快照，评估结束即释放随快照失效的缓存内存。
+* **大规模可用**：特征以紧凑 `array('d')` 存储，点积 / 随机数 / 全库占比按版号与种子
+  缓存于样本与快照，预热后单次评估为亚毫秒级，小批增撤后首轮评估约十几毫秒；
+  明细支持 `limit` 只取占比降序前 N 条，大批次样本号在页面折叠显示。
 
 ---
 
@@ -121,6 +126,11 @@ b_i = ln(−ln u_i) − log_w_i
 | 撤回后重新合入：零漂移完全复原 | `test_withdraw_then_reingest_zero_drift_restoration` |
 | 撤回未入选批次：已抽复审序不变 | `test_withdraw_unselected_batch_keeps_drawn_order` |
 | 增撤 1 条小批的开销不随在库总数（2 万条）增长 | `test_small_batch_cost_independent_of_library_size` |
+| `limit` 只裁剪明细前缀，估值 / 最大占比 / 复审序不变 | `LimitTests`、`SpecScenarioTests` |
+| 3.2 万条 × 128 维、4 版号：limit=50 时估值 4.509393、首轮 66 | `SpecScenarioTests` |
+| 写操作不等在途评估；并发读到的批大小总是已提交值 | `ConcurrencyTests` |
+| 在途撤回不报错，评估结束后样本内存可回收 | `test_inflight_withdrawal_does_not_error_and_frees_memory` |
+| 增量继承的全库分析与从零重算一致（≤1e-9） | `IncrementalCacheTests` |
 | 各类非法输入整批拒收、快照前后一致 | `RejectionTests` |
 | 发布新版号不改旧会话 | `VersionAndSessionTests.test_new_version_does_not_change_old_session` |
 | 空库置空、重新填充后恢复 | `EmptyLibraryTests` |
@@ -144,9 +154,18 @@ b_i = ln(−ln u_i) − log_w_i
 | GET | `/api/batches` | 批次列表 |
 | DELETE | `/api/batches/{batch_id}` | 撤回批次、释放样本号 |
 | GET | `/api/sessions/{id}/evaluation` | 评估结果（估值 / 最大占比 / 复审序 / 明细） |
+| GET | `/api/sessions/{id}/evaluation?limit=N` | 同上，`samples` 只返回占比降序前 N 条（N 为非负整数；缺省全量；非法 400） |
 
 错误响应统一为 `{"error": "...", "message": "..."}`，状态码：
 400 数据错误、404 资源不存在、409 冲突拒收。
+
+### `limit` 语义（可选）
+
+* 缺省（不传）时返回全量明细，`limit` 字段为 `null`。
+* 传值时 `samples` 只返回**占比降序的前 `limit` 条**，且与全量结果的前缀逐条相同。
+* 估值、最大占比、复审序**始终按全库计算**，`limit` 不改变它们。
+* `limit` 必须是非负整数；空串、负数、小数、非数字、重复参数均返回 400。
+* 页面默认 `limit=50`，可自行调整；大批次样本号在列表中折叠显示。
 
 ---
 
@@ -163,7 +182,7 @@ b_i = ln(−ln u_i) − log_w_i
 │       ├── styles.css
 │       └── app.js         # 前端交互与不变量自检
 ├── tests/
-│   └── test_core.py       # 29 个 unittest 用例
+│   └── test_core.py       # 42 个 unittest 用例
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt       # 无第三方依赖（保留以便扩展）
@@ -172,9 +191,15 @@ b_i = ln(−ln u_i) − log_w_i
 
 ## 六、设计备注
 
-* 存储为线程安全内存结构（`threading.RLock` 保护，所有操作原子），
-  合入 / 撤回只触碰本批样本（字典增删），复杂度 `O(批大小)`，与在库总量无关；
-  评估本身为固有 `O(在库样本数)`。
+* 存储为不可变快照：写操作在写锁内一次性换入新快照（成员表原地维护、
+  条目表仅复制指针），读者只取快照引用后在锁外计算。因此合入 / 撤回从不等待评估，
+  评估也不会读到半提交状态；评估局部引用释放后，被撤回批次的内存自然回收。
+  对旧快照的惰性缓存填充与写操作互不阻塞（填充只写条目自身与旧快照的分析表）。
+* 特征用 `array('d')`（每维 8 字节）紧凑存放；每条样本缓存“版号 → 点积 / 对数权重”
+  与“种子 → 随机数 / 复审序键”，每个快照缓存“版号 → 全库分析（平移 exp 权重、
+  估值、最大占比、明细序）”与“(版号, 种子, 抽样额) → 复审序”。小批合入 / 撤回时
+  分析结果按 `exps` 增量迁移、复审序键只补算新样本：预热后单次评估为亚毫秒级，
+  小改动后的首轮评估约十几毫秒（仅指针级迁移，不重做全库点积）。
 * 随机数由 SHA-256(种子, 样本号) 派生，同种子同样本号永远同结果，
   不依赖全局 RNG 状态，因此撤回 / 重洗不会污染复审序。
 * 服务端 JSON 解析拒绝 `NaN / Infinity` 字面量，输出同样为严格 JSON。
